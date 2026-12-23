@@ -83,6 +83,14 @@ async function boot() {
       onLog: (entry) => {
         state.lastLog = entry.message;
         post({ type: 'LOG', entry });
+      },
+      onGesture: (gesture) => {
+        post({
+          type: 'GESTURE',
+          gesture: gesture.type,
+          timestamp: gesture.timestamp,
+          confidence: gesture.confidence || 0
+        });
       }
     });
 

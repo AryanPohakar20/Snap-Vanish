@@ -14,7 +14,7 @@ export class HandTracker {
   constructor(options = {}) {
     this.wasmBasePath = options.wasmBasePath;
     this.modelUrl = options.modelUrl;
-    this.numHands = options.numHands || 1;
+    this.numHands = options.numHands || 2;
     this.landmarker = null;
     this.lastResult = null;
     this.lastTimestamp = 0;
@@ -22,6 +22,7 @@ export class HandTracker {
     this.errorCount = 0;
     this.lastError = null;
     this.delegate = 'unknown';
+    this.preferredHandLabel = null;
   }
 
   async init() {
@@ -65,12 +66,43 @@ export class HandTracker {
       const mediaTimestamp = this.nextMediaTimestamp(timestampMs);
       const result = this.landmarker.detectForVideo(source, mediaTimestamp);
       this.errorCount = 0;
-      const landmarks = result && result.landmarks && result.landmarks[0] ? result.landmarks[0] : null;
-      const handedness =
-        result && result.handedness && result.handedness[0] && result.handedness[0][0]
-          ? result.handedness[0][0]
+      const hands = [];
+      const allLandmarks = (result && result.landmarks) || [];
+      const allHandedness = (result && result.handedness) || [];
+      for (let index = 0; index < allLandmarks.length; index += 1) {
+        const landmarks = allLandmarks[index];
+        if (!Array.isArray(landmarks) || landmarks.length < 21) continue;
+        const handedness =
+          allHandedness[index] && allHandedness[index][0] ? allHandedness[index][0] : null;
+        hands.push({
+          landmarks,
+          handedness,
+          confidence: handedness && Number.isFinite(handedness.score) ? handedness.score : 0
+        });
+      }
+      const primary =
+        hands.find(
+          (hand) =>
+            this.preferredHandLabel &&
+            hand.handedness &&
+            (hand.handedness.categoryName || hand.handedness.label) === this.preferredHandLabel
+        ) ||
+        hands[0] ||
+        null;
+      const primaryLabel =
+        primary && primary.handedness
+          ? primary.handedness.categoryName || primary.handedness.label || null
           : null;
-      this.lastResult = landmarks ? { landmarks, handedness, at: Date.now() } : null;
+      this.preferredHandLabel = primaryLabel;
+      this.lastResult = primary
+        ? {
+            landmarks: primary.landmarks,
+            handedness: primary.handedness,
+            confidence: primary.confidence,
+            hands,
+            at: Date.now()
+          }
+        : null;
       return this.lastResult;
     } catch (error) {
       this.errorCount += 1;

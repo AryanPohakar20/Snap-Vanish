@@ -113,6 +113,10 @@ Absolute Cinema must safely coexist with an active Snap Vanish state:
 - When the five-second cycle ends, the adapter resumes the **current** Snap Vanish state. It does not reset, cancel or replay the snap animation.
 - The preview test exercises this policy by starting a vanish during the meme cycle and verifying that the meme remains visible until expiry, then the vanished frame resumes.
 
+### Gesture-triggered activation
+
+The existing MediaPipe hand tracker feeds an isolated hands-up detector. When both hands are raised, `content/pipeline.js` emits a discrete `BOTH_HANDS_RAISED` event; `content/gesture-router.js` forwards it to `effects/effect-state-controller.js`, which starts the same Absolute Cinema render mode used by the popup button. A `FINGER_SNAP` during the meme stops the render mode and then toggles the underlying LIVE/VANISHED base state through the existing `TRIGGER` path. The meme still has exclusive control of the outgoing canvas while active; no Thanos frame is composited over it. When the timer expires normally, the base state is unchanged and the adapter resumes it automatically.
+
 ## 9. Message contract
 
 All page messages use the existing `__snapVanish` channel and the content session identifier.

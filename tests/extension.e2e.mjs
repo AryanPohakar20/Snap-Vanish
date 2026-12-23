@@ -502,6 +502,163 @@ test('absolute cinema renders on the outgoing meeting canvas and restores it', {
   }
 });
 
+test('gesture events route hands-up to Absolute Cinema and snap to the base effect', { timeout: 120000 }, async () => {
+  const app = await launchExtension();
+  const { context, extensionId, errors, watchPage } = app;
+
+  try {
+    const html = `<!doctype html>
+      <html><head><meta charset="utf-8"><title>Fake Google Meet</title></head>
+      <body>
+        <h1>Fake meeting</h1>
+        <video id="out" autoplay playsinline muted></video>
+        <script>
+          window.__sv = { stream: null, videoTrack: null, audioTrack: null, ready: false };
+          window.__startCamera = async () => {
+            if (window.__sv.stream) return window.__sv.stream.id;
+            const stream = await navigator.mediaDevices.getUserMedia({
+              video: { width: { ideal: 640 }, height: { ideal: 480 } },
+              audio: true
+            });
+            const video = document.getElementById('out');
+            video.muted = true;
+            video.srcObject = stream;
+            await video.play();
+            window.__sv.stream = stream;
+            window.__sv.videoTrack = stream.getVideoTracks()[0];
+            window.__sv.audioTrack = stream.getAudioTracks()[0];
+            window.__sv.ready = true;
+            return stream.id;
+          };
+        </script>
+      </body></html>`;
+
+    await context.route('https://meet.google.com/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html })
+    );
+
+    const meeting = await context.newPage();
+    watchPage(meeting, 'meeting');
+    await meeting.goto('https://meet.google.com/gesture-test');
+    await meeting.waitForSelector('#snap-vanish-root', { state: 'attached', timeout: 20000 });
+
+    const popup = await context.newPage();
+    watchPage(popup, 'popup');
+    await popup.goto(`chrome-extension://${extensionId}/popup/popup.html`);
+    await meeting.bringToFront();
+
+    const readyStatus = await waitForAdapterReady(popup);
+    assert.equal(readyStatus?.ok, true);
+    assert.equal(readyStatus?.active?.content?.adapterReady, true);
+
+    await meeting.evaluate(() => window.__startCamera());
+    await meeting.waitForFunction(
+      () =>
+        window.__sv.ready === true &&
+        document.getElementById('out').readyState >= 2 &&
+        document.documentElement.dataset.snapVanishStream === 'replaced',
+      undefined,
+      { timeout: 20000 }
+    );
+
+    const readStatus = () =>
+      popup.evaluate(() => chrome.runtime.sendMessage({ target: 'background', type: 'GET_STATUS' }));
+
+    let status = null;
+    const statusDeadline = Date.now() + 45000;
+    while (Date.now() < statusDeadline) {
+      status = await readStatus();
+      const contentStatus = status?.active?.content;
+      if (contentStatus?.ready && contentStatus?.maskCoverage > 0) break;
+      await delay(250);
+    }
+    assert.equal(status?.active?.content?.ready, true, 'vision pipeline should be ready');
+
+    let visionFrame = null;
+    const frameDeadline = Date.now() + 10000;
+    while (Date.now() < frameDeadline && !visionFrame) {
+      visionFrame = meeting.frames().find((frame) => frame.url().includes('vision-frame.html'));
+      if (!visionFrame) await delay(200);
+    }
+    assert.ok(visionFrame, 'vision iframe should exist');
+
+    const sendGesture = (gesture) =>
+      visionFrame.evaluate(
+        (name) =>
+          window.parent.postMessage(
+            { __svVision: true, type: 'GESTURE', gesture: name, timestamp: Date.now(), confidence: 1 },
+            '*'
+          ),
+        gesture
+      );
+
+    const memeUrl = `chrome-extension://${extensionId}/assets/images/CINEMA.jpeg`;
+    await sendGesture('BOTH_HANDS_RAISED');
+    await meeting.waitForFunction(
+      () => document.documentElement.dataset.snapVanishAbsoluteCinema === 'on',
+      undefined,
+      { timeout: 5000 }
+    );
+    await delay(350);
+    const during = await waitForVideoSample(meeting, '#out');
+    const memePixels = await sampleImageAt(popup, memeUrl, during.width, during.height, true);
+    const memeDistance = meanPixelDistance(during.pixels, memePixels);
+    assert.ok(
+      memeDistance < 18,
+      `hands-up should show the meme on the outgoing canvas (distance ${memeDistance.toFixed(1)})`
+    );
+
+    await sendGesture('FINGER_SNAP');
+    await meeting.waitForFunction(
+      () => document.documentElement.dataset.snapVanishAbsoluteCinema === 'off',
+      undefined,
+      { timeout: 5000 }
+    );
+
+    let state = '';
+    const seenStates = [];
+    const vanishDeadline = Date.now() + 12000;
+    while (Date.now() < vanishDeadline) {
+      status = await readStatus();
+      const content = status?.active?.content;
+      state = content?.state || '';
+      if (seenStates.length < 20) {
+        seenStates.push({
+          kind: status?.active?.kind,
+          state,
+          effect: content?.effect,
+          lastGesture: content?.lastGesture && content.lastGesture.type,
+          lastTriggerSource: content?.lastTriggerSource,
+          error: content?.error
+        });
+      }
+      if (state === 'VANISHED') break;
+      await delay(200);
+    }
+    assert.equal(
+      state,
+      'VANISHED',
+      `snap during the meme should toggle the base effect: ${JSON.stringify(seenStates)}`
+    );
+
+    await delay(500);
+    await sendGesture('FINGER_SNAP');
+    let returnState = '';
+    const returnDeadline = Date.now() + 12000;
+    while (Date.now() < returnDeadline) {
+      status = await readStatus();
+      returnState = status?.active?.content?.state || '';
+      if (returnState === 'REASSEMBLING' || returnState === 'VISIBLE') break;
+      await delay(200);
+    }
+    assert.match(returnState, /REASSEMBLING|VISIBLE/, 'second snap should restore the base effect');
+
+    assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`);
+  } finally {
+    await app.close();
+  }
+});
+
 test('content script and meeting adapter initialize on a supported host', { timeout: 120000 }, async () => {
   const app = await launchExtension();
   const { context, extensionId, errors, watchPage } = app;

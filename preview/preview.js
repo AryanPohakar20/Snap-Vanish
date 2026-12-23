@@ -7,6 +7,11 @@ import {
 import { DEFAULT_SETTINGS, loadSettings, sanitizeSettings } from '../lib/settings.js';
 import { PLATE_KEY, PLATE_META_KEY } from '../lib/storage-keys.js';
 import { MSG } from '../lib/messages.js';
+import { createGestureRouter } from '../content/gesture-router.js';
+import {
+  BASE_STATES,
+  createEffectStateController
+} from '../effects/effect-state-controller.js';
 
 const absoluteCinema = createAbsoluteCinemaController({
   onStop: () => renderStage()
@@ -89,6 +94,34 @@ let assets = {
   bundle: 'checking'
 };
 const logs = [];
+
+function previewBaseState() {
+  if (!pipeline) return BASE_STATES.LIVE;
+  const state = pipeline.getStatus().state;
+  return state === 'VANISHED' || state === 'DISINTEGRATING'
+    ? BASE_STATES.VANISHED
+    : BASE_STATES.LIVE;
+}
+
+const previewEffectController = createEffectStateController({
+  getBaseState: () => previewBaseState(),
+  isMemeActive: () => absoluteCinema.isActive(),
+  startMeme: () => showAbsoluteCinema(),
+  stopMeme: (reason) => {
+    const wasActive = absoluteCinema.stop(reason);
+    if (wasActive) renderStage();
+    return wasActive;
+  },
+  toggleBase: async (event) => triggerVanish(event.source || 'gesture-snap'),
+  onLog: (entry) => addLog(entry.level || 'info', entry.message)
+});
+
+const previewGestureRouter = createGestureRouter({
+  onSnap: (event) => previewEffectController.handleSnap(event),
+  onHandsRaised: (event) => previewEffectController.handleHandsRaised(event),
+  handsCooldownMs: 1500,
+  onLog: (entry) => addLog(entry.level || 'info', entry.message)
+});
 
 function sendToBackground(type, payload = {}, timeout = 12000) {
   return Promise.race([
@@ -362,6 +395,13 @@ function createPipeline() {
     },
     onLog: (entry) => {
       addLog(entry.level || 'info', entry.message);
+    },
+    onGesture: (gesture) => {
+      previewGestureRouter.route({
+        type: gesture.type,
+        timestamp: gesture.timestamp,
+        confidence: gesture.confidence
+      });
     }
   });
 }
@@ -1185,6 +1225,8 @@ async function boot() {
 
 function cleanup() {
   absoluteCinemaRequest += 1;
+  previewGestureRouter.reset();
+  previewEffectController.dispose();
   absoluteCinema.dispose();
   if (diagnosticsTimer) clearInterval(diagnosticsTimer);
   if (saveTimer) clearTimeout(saveTimer);

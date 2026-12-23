@@ -6,6 +6,11 @@ import {
   ABSOLUTE_CINEMA_MEME_PATH,
   createAbsoluteCinemaController
 } from './absolute-cinema/controller.js';
+import { createGestureRouter } from './gesture-router.js';
+import {
+  BASE_STATES,
+  createEffectStateController
+} from '../effects/effect-state-controller.js';
 
 const SITE = detectSiteFromUrl(location.href);
 
@@ -58,6 +63,34 @@ function start() {
         modeId: cinemaModeId,
         session
       });
+    }
+  });
+  const effectStateController = createEffectStateController({
+    getBaseState: () => baseStateFromStatus(visionStatus),
+    isMemeActive: () => absoluteCinema.isActive(),
+    startMeme: () => startMemeForGesture(),
+    stopMeme: (reason) => {
+      const wasActive = absoluteCinema.stop(reason);
+      if (wasActive) renderUi();
+      return wasActive;
+    },
+    toggleBase: (event) => requestGestureBaseToggle(event),
+    onLog: (entry) => {
+      lastLog = entry.message;
+      if (entry.level && entry.level !== 'info') {
+        console[entry.level === 'error' ? 'error' : 'warn']('[Snap Vanish]', entry.message);
+      }
+    }
+  });
+  const gestureRouter = createGestureRouter({
+    onSnap: (event) => effectStateController.handleSnap(event),
+    onHandsRaised: (event) => effectStateController.handleHandsRaised(event),
+    handsCooldownMs: 1500,
+    onLog: (entry) => {
+      lastLog = entry.message;
+      if (entry.level && entry.level !== 'info') {
+        console[entry.level === 'error' ? 'error' : 'warn']('[Snap Vanish]', entry.message);
+      }
     }
   });
 
@@ -258,6 +291,15 @@ function start() {
   }
 
   function onVisionMessage(data) {
+    if (data.type === 'GESTURE') {
+      gestureRouter.route({
+        type: data.gesture,
+        timestamp: data.timestamp,
+        confidence: data.confidence || 0
+      });
+      return;
+    }
+
     if (data.type === 'READY') {
       visionReady = true;
       visionInitializing = false;
@@ -623,6 +665,48 @@ function start() {
     };
   }
 
+  function baseStateFromStatus(status) {
+    if (!status) return BASE_STATES.LIVE;
+    return status.state === 'VANISHED' || status.state === 'DISINTEGRATING'
+      ? BASE_STATES.VANISHED
+      : BASE_STATES.LIVE;
+  }
+
+  async function startMemeForGesture() {
+    const result = await showAbsoluteCinema();
+    if (!result.ok && !result.superseded) {
+      showToast(
+        `Absolute Cinema: ${result.message || result.reason || 'could not start'}`,
+        'warning',
+        5000
+      );
+    }
+    return result;
+  }
+
+  async function requestGestureBaseToggle(event = {}) {
+    if (!visionAvailable()) {
+      return { ok: false, reason: 'vision-not-ready' };
+    }
+    try {
+      const data = await visionRequest(
+        'TRIGGER',
+        {
+          source: event.source || 'gesture-snap',
+          timestamp: event.timestamp
+        },
+        8000
+      );
+      if (data.status) visionStatus = data.status;
+      renderUi();
+      sendContentState(true);
+      return data.result || { ok: false, reason: 'no-result' };
+    } catch (error) {
+      lastLog = error.message;
+      return { ok: false, reason: 'vision-timeout', message: error.message };
+    }
+  }
+
   function onRuntimeMessage(message, _sender, sendResponse) {
     if (!message) return false;
     if (message.target && message.target !== 'content') return false;
@@ -826,6 +910,8 @@ function start() {
         audioService,
         plateInfo,
         visionReady,
+        effect: effectStateController.getState(),
+        gestureRouter: gestureRouter.getDebug(),
         error: visionError || visionStatus.error || null
       };
     }
@@ -846,6 +932,8 @@ function start() {
       segmentationReady: false,
       audio: { ...audioService },
       mic: { muted: Boolean(adapterAudio.muted), lastAction: 'idle' },
+      effect: effectStateController.getState(),
+      gestureRouter: gestureRouter.getDebug(),
       error: visionError || lastLog || null
     };
   }
@@ -867,6 +955,8 @@ function start() {
   }
 
   function dispose() {
+    gestureRouter.reset();
+    effectStateController.dispose();
     absoluteCinema.dispose();
     cinemaModeId = 0;
     for (const pending of cinemaPending.values()) clearTimeout(pending.timer);
@@ -1091,15 +1181,26 @@ function start() {
     const bool = (value) => (value ? 'yes' : 'no');
     const mic = status.mic || {};
     const audio = status.audio || {};
+    const handsUp = status.handsUp || {};
+    const handsUpDebug = status.handsUpDebug || {};
+    const snap = status.snap || {};
+    const lags = audio.arrivalLagMs || null;
+    const router = status.gestureRouter || {};
+    const routerCounts = router.counters || {};
+    const routerRejected = router.rejected || {};
     return [
       `state: ${status.state} (${status.uiState})`,
       `ready: ${bool(status.ready)}  vision: ${bool(visionReady)}  adapter: ${bool(adapterReady)}`,
-      `fps: ${Math.round(Number(status.fps) || 0)}  cost: ${Math.round(Number(status.processCost) || 0)}ms`,
-      `hand: ${bool(status.handReady)} present ${bool(status.handPresent)} conf ${pct(status.handConfidence)}`,
+      `fps: ${Math.round(Number(status.fps) || 0)}  visionFps: ${Number(status.visionFps || 0).toFixed(1)}  handFps: ${Number(status.handDetectFps || 0).toFixed(1)}  cost: ${Math.round(Number(status.processCost) || 0)}ms`,
+      `hand: ${bool(status.handReady)} present ${bool(status.handPresent)} count ${status.handCount || 0} conf ${pct(status.handConfidence)}`,
+      `hands-up: ${handsUp.active ? 'active' : 'idle'} ${handsUp.reason || handsUpDebug.lastReason || '-'} wrists [${(handsUp.wristHeights || []).join(', ') || '-'}] dwell ${handsUp.dwellMs || 0}ms triggers ${handsUpDebug.triggerCount || 0}`,
+      `snap: ${snap.reason || '-'} conf ${pct(snap.confidence)} pinch ${Number(snap.pinch || 0).toFixed(2)} speed ${Number(snap.tipSpeed || 0).toFixed(1)} pending ${bool(snap.pending)}${snap.pending ? ` ${snap.pendingWaitMs}ms` : ''} mode ${snap.mode || '-'}`,
+      `gesture: ${status.lastGesture ? status.lastGesture.type : 'none'} up ${bool(handsUp.active)} effect ${status.effect ? status.effect.base : '-'}${status.effect && status.effect.override ? `/${status.effect.override}` : ''}`,
+      `router: snap ${routerCounts.FINGER_SNAP || 0}/${routerRejected.FINGER_SNAP || 0} up ${routerCounts.BOTH_HANDS_RAISED || 0}/${routerRejected.BOTH_HANDS_RAISED || 0} (accepted/rejected)`,
       `mask: ${pct(status.maskCoverage)}  seg: ${bool(status.segmentationReady)}`,
       `plate: ${bool(status.hasPlate)} ${status.plateSource || ''}${status.platePlaceholder ? ' placeholder' : ''}`,
       `mic: muted ${bool(mic.muted)} we ${bool(mic.weMuted)} touch ${bool(mic.userTouchedMic)} override ${bool(mic.overrideDetected)}`,
-      `audio: ${audio.running ? 'running' : 'idle'} ${audio.mode || ''} sens ${status.sensitivity}${audio.error ? ` · ${audio.error}` : ''}`
+      `audio: ${audio.running ? 'running' : 'idle'} ${audio.mode || ''} sens ${status.sensitivity} · lag ${lags ? `${lags.last}ms (${lags.min}/${lags.median}/${lags.max})` : '-'} · noVis ${snap.audioOnlyCount || 0} noAudio ${snap.unconfirmedCandidates || 0}${audio.error ? ` · ${audio.error}` : ''}`
     ].join('\n');
   }
 

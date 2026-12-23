@@ -36,6 +36,18 @@ Then open `chrome://extensions`, enable Developer mode, choose **Load unpacked**
 5. Snap again to return.
 6. Click **Absolute Cinema** in the popup or on the in-meeting overlay to draw the bundled meme on your outgoing camera for five seconds. Click it again during the cycle to restart the five seconds.
 
+## Gesture controls
+
+The existing MediaPipe hand tracker is the single source of hand landmarks. A finger snap uses the existing snap detector and microphone confirmation. Raising both hands uses a separate hands-up detector that consumes the same landmarks, so there is no second MediaPipe instance, model load or detection loop.
+
+- **Finger snap:** LIVE toggles to VANISHED, VANISHED toggles to LIVE. A snap is one discrete event; the detector's existing cooldown and the gesture router prevent repeats.
+- **Both hands raised:** starts the existing Absolute Cinema outgoing-camera meme for five seconds. Raising both hands again during the cycle restarts the five-second timer.
+- **Snap during the meme:** cancels the meme and toggles the underlying LIVE/VANISHED base state. When the meme timer expires normally, the base state resumes unchanged.
+
+Hands-up detection uses frame-relative wrist positions because MediaPipe Hands does not provide shoulder landmarks and this project does not run a pose model. Defaults are two detected hands, both wrists at or above the upper half of the frame (`raiseThreshold: 0.50`) held for 300 ms (`dwellMs`), with a 250 ms grace window for brief tracking losses, a 1.5-second activation cooldown and release hysteresis at 62% (`releaseThreshold: 0.62`). The gesture re-arms after both hands are seen below the release threshold for 200 ms (`releaseMs`) or after fewer than two raised hands are seen for 600 ms (`rearmAbsentMs`) — so lowering your hands out of frame also re-arms it.
+
+Calibrate in `vision/hands-up-detector.js` or by passing `handsUp` options to `SnapVanishPipeline`. If your camera framing puts your head high or low in the frame, adjust `raiseThreshold` and `releaseThreshold` together. Lower `dwellMs` for a faster trigger or raise it to reject more false positives. Keep `releaseThreshold` clearly above `raiseThreshold` to avoid flicker at the boundary. The frame-relative approach can be fooled by a very high camera angle, by one hand held near the face, or by two hands that are not actually raised; use the local preview diagnostics (`hand count`, `hands-up`, `last gesture`) when tuning.
+
 Absolute Cinema reuses the existing outgoing canvas and capture stream. It does not create another camera stream, replace the video track or change microphone state. While it is active, the meme has visual priority over the live camera and the Snap Vanish output, but the snap state machine, mute handling and pipeline continue. The normal camera or current Snap Vanish frame resumes when the five seconds end. The meme is pre-mirrored inside an isolated draw so meeting clients that mirror the outgoing camera image show the text in the correct orientation; the camera path is unchanged.
 
 The popup has a **Local preview** button. The preview uses the same pipeline with your camera and microphone, shows local model/asset diagnostics, and is the best place to verify the effect without joining a call. The preview shows Absolute Cinema on its local display canvas too.
@@ -60,10 +72,13 @@ Automated tests verify that the content script and meeting adapter initialize on
 
 - `background.js` routes messages, tracks tab state, manages the offscreen document and stores settings.
 - `content/meeting-adapter.js` runs in the page's MAIN world, wraps `getUserMedia`, replaces outgoing video tracks with a canvas track and controls outgoing audio track enablement.
-- `content/content-src.js` runs in the isolated world, creates the Snap Vanish UI and a hidden vision iframe, and coordinates the adapter and the Absolute Cinema timer.
+- `content/content-src.js` runs in the isolated world, creates the Snap Vanish UI and a hidden vision iframe, and coordinates the adapter, gesture router and Absolute Cinema timer.
+- `content/gesture-router.js` converts normalized `FINGER_SNAP` and `BOTH_HANDS_RAISED` events into effect commands with per-gesture cooldowns.
 - `content/absolute-cinema/controller.js` provides the shared five-second timer with restart and stale-callback guards.
 - `content/meeting-adapter.js` also owns the final outgoing-canvas render switch used by Absolute Cinema.
-- `content/pipeline.js` owns the state machine, MediaPipe hand/segmentation inference, face-free background reconstruction and dust rendering.
+- `content/pipeline.js` owns the state machine, MediaPipe hand/segmentation inference, face-free background reconstruction, dust rendering and discrete gesture emission.
+- `vision/hands-up-detector.js` consumes the existing tracker's landmarks, applies consecutive-frame validation, hysteresis, re-arming and temporary-loss handling.
+- `effects/effect-state-controller.js` owns the LIVE/VANISHED base state plus the temporary MEME override and serializes effect commands.
 - `effects/` contains the particle system, WebGL renderer, shaders and state machine.
 - `audio/` contains the microphone transient analyzer, worklet and mute controller.
 - `preview/` and `popup/` are native ES-module extension pages.
@@ -75,7 +90,7 @@ Automated tests verify that the content script and meeting adapter initialize on
 npm test
 ```
 
-This builds and validates the extension, runs Node unit tests, then launches the bundled Playwright Chromium with the extension loaded. The browser tests use fake media devices to exercise the local preview and a routed fake Google Meet page. They cover a full vanish/return cycle, popup routing, live audio sensitivity, content-script initialization, Absolute Cinema rendering in the outgoing canvas, five-second expiry, repeated-activation restart, unchanged video/audio tracks, the no-camera error, and meme visual priority during a preview vanish.
+This builds and validates the extension, runs Node unit tests, then launches the bundled Playwright Chromium with the extension loaded. The browser tests use fake media devices to exercise the local preview and a routed fake Google Meet page. They cover a full vanish/return cycle, popup routing, live audio sensitivity, content-script initialization, Absolute Cinema rendering in the outgoing canvas, five-second expiry, repeated-activation restart, unchanged video/audio tracks, the no-camera error, and meme visual priority during a preview vanish. The browser suite also injects synthetic gesture events into the vision iframe to verify that hands-up reaches the outgoing meme and a snap cancels it and toggles the base effect. Unit tests cover hands-up consecutive-frame validation, re-arming, temporary landmark loss, gesture cooldown deduplication, and the LIVE/VANISHED/MEME state transitions.
 
 Useful individual commands:
 

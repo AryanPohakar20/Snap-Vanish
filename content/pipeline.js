@@ -1,6 +1,7 @@
 import { StateMachine, STATES, UI_STATES } from '../effects/state-machine.js';
 import { HandTracker } from '../vision/hand-tracker.js';
 import { SnapDetector } from '../vision/snap-detector.js';
+import { HandsUpDetector } from '../vision/hands-up-detector.js';
 import { PersonSegmenter } from '../vision/person-segmentation.js';
 import { BackgroundReconstruction } from '../vision/background-reconstruction.js';
 import { DustRenderer } from '../effects/renderer.js';
@@ -66,6 +67,7 @@ export class SnapVanishPipeline {
     this.onState = options.onState || (() => {});
     this.onError = options.onError || (() => {});
     this.onLog = options.onLog || (() => {});
+    this.onGesture = options.onGesture || (() => {});
 
     this.stateMachine = new StateMachine({
       duration: this.settings.dustDuration,
@@ -77,6 +79,7 @@ export class SnapVanishPipeline {
       sensitivity: this.settings.sensitivity,
       audioConfirmation: this.settings.audioConfirmation
     });
+    this.handsUpDetector = new HandsUpDetector(options.handsUp || {});
     this.particles = new ParticleSystem();
     this.background = new BackgroundReconstruction({ maxWidth: 960 });
     this.renderer = null;
@@ -112,6 +115,9 @@ export class SnapVanishPipeline {
     this.lastError = null;
 
     this.lastHandAt = 0;
+    this.lastHandsUp = null;
+    this.lastGesture = null;
+    this.gestureCount = 0;
     this.lastSegmentationAt = 0;
     this.lastPlateObserveAt = 0;
     this.lastFrameAt = 0;
@@ -126,6 +132,14 @@ export class SnapVanishPipeline {
     this.lastTriggerAt = 0;
     this.lastAudioAt = 0;
     this.audioTransientCount = 0;
+    this.audioArrivalLags = [];
+    this.visionFrameTimes = [];
+    this.handDetectTimes = [];
+    this.visionFps = 0;
+    this.handDetectFps = 0;
+    this.audioMode = null;
+    this.lastDebugLogAt = 0;
+    this.lastDebugReason = null;
     this.audioServiceStatus = { running: false, mode: 'idle' };
     this.muteController = new MuteController({
       getMuted: () => {
@@ -160,6 +174,8 @@ export class SnapVanishPipeline {
       this.previousState = detail.state;
       this.notify(`state:${detail.reason || detail.state}`);
     });
+
+    this.updateSnapAudioMode();
   }
 
   async init() {
@@ -197,7 +213,8 @@ export class SnapVanishPipeline {
 
       this.handTracker = new HandTracker({
         wasmBasePath: extensionUrl(WASM_PATH),
-        modelUrl: extensionUrl(HAND_MODEL_PATH)
+        modelUrl: extensionUrl(HAND_MODEL_PATH),
+        numHands: 2
       });
       this.segmenter = new PersonSegmenter({
         wasmBasePath: extensionUrl(WASM_PATH),
@@ -244,7 +261,7 @@ export class SnapVanishPipeline {
     this.stateMachine.setDuration(sanitized.dustDuration);
     this.stateMachine.setCooldown(Math.round(1700 - (sanitized.sensitivity / 100) * 800));
     this.detector.setSensitivity(sanitized.sensitivity);
-    this.detector.setAudioConfirmation(sanitized.audioConfirmation);
+    this.updateSnapAudioMode();
 
     if (wasEnabled !== sanitized.enabled) {
       this.setEnabled(sanitized.enabled);
@@ -285,13 +302,55 @@ export class SnapVanishPipeline {
   addAudioTransient(time, strength = 1, meta = {}) {
     this.lastAudioAt = time;
     this.audioTransientCount += 1;
-    this.detector.addAudioTransient(time, strength, meta);
+    if (Number.isFinite(time)) {
+      this.audioArrivalLags.push(Math.max(0, Date.now() - time));
+      if (this.audioArrivalLags.length > 60) this.audioArrivalLags.shift();
+    }
+    const result = this.detector.addAudioTransient(time, strength, meta);
+    if (result && result.confirmed) {
+      const state = this.stateMachine.state;
+      if (state === STATES.VISIBLE || state === STATES.VANISHED) {
+        this.emitGesture({
+          type: 'FINGER_SNAP',
+          timestamp: result.timestamp || time,
+          confidence: result.confidence,
+          audioConfirmed: true,
+          source: 'audio'
+        });
+      }
+      this.debugEvent(`snap confirmed from audio (${Math.round((result.confidence || 0) * 100)}%)`);
+    }
     this.notify('audio-transient');
   }
 
   setAudioServiceStatus(status = {}) {
     this.audioServiceStatus = { ...this.audioServiceStatus, ...status };
+    this.updateSnapAudioMode();
     this.notify('audio-status');
+  }
+
+  updateSnapAudioMode() {
+    const enabled = Boolean(this.settings.audioConfirmation && this.audioServiceStatus.running);
+    if (this.detector.audioConfirmation !== enabled) {
+      this.detector.setAudioConfirmation(enabled);
+    }
+    const mode = enabled ? 'audio-confirmed' : 'visual-only';
+    if (this.audioMode !== mode) {
+      this.audioMode = mode;
+      this.onLog({ message: `Snap detection mode: ${mode}`, level: 'info' });
+    }
+  }
+
+  debugEvent(message) {
+    if (!this.settings.showDebugOverlay) return;
+    const now = Date.now();
+    if (now - this.lastDebugLogAt < 500) return;
+    this.lastDebugLogAt = now;
+    try {
+      console.debug('[Snap Vanish]', message);
+    } catch {
+      // Best-effort diagnostics.
+    }
   }
 
   ensureCanvasSize(source) {
@@ -328,6 +387,7 @@ export class SnapVanishPipeline {
     if (!source) return null;
     if (!this.ensureCanvasSize(source)) return null;
 
+    this.recordVisionFrame(timestamp);
     const started = performance.now();
     this.inputCtx.drawImage(source, 0, 0, this.inputCanvas.width, this.inputCanvas.height);
 
@@ -377,18 +437,8 @@ export class SnapVanishPipeline {
       const hand = this.handTracker.detect(this.visionCanvas, now);
       this.lastHandAt = now;
       this.lastHand = hand;
-      if (hand && hand.landmarks) {
-        const result = this.detector.update(hand.landmarks, now);
-        this.lastDetection = result;
-        if (result && result.confirmed) {
-          if (this.stateMachine.state === STATES.VISIBLE) {
-            this.triggerSnap('snap', now);
-          }
-        }
-      } else {
-        this.detector.update(null, now);
-        this.lastDetection = { detected: false, reason: 'no-hand', confidence: 0 };
-      }
+      this.recordHandDetect(now);
+      this.processHandFrame(hand, now);
     }
 
     const segmentationInterval = force ? 0 : 120;
@@ -420,14 +470,99 @@ export class SnapVanishPipeline {
     const hand = this.handTracker.detect(this.visionCanvas, now);
     this.lastHandAt = now;
     this.lastHand = hand;
+    this.recordHandDetect(now);
+    this.processHandFrame(hand, now);
+  }
+
+  recordVisionFrame(timestamp) {
+    const now = Number.isFinite(timestamp) ? timestamp : Date.now();
+    this.visionFrameTimes.push(now);
+    const cutoff = now - 2000;
+    while (this.visionFrameTimes.length && this.visionFrameTimes[0] < cutoff) {
+      this.visionFrameTimes.shift();
+    }
+    const span = now - this.visionFrameTimes[0];
+    this.visionFps =
+      this.visionFrameTimes.length > 1 && span > 0
+        ? ((this.visionFrameTimes.length - 1) * 1000) / span
+        : 0;
+  }
+
+  recordHandDetect(timestamp) {
+    const now = Number.isFinite(timestamp) ? timestamp : Date.now();
+    this.handDetectTimes.push(now);
+    const cutoff = now - 2000;
+    while (this.handDetectTimes.length && this.handDetectTimes[0] < cutoff) {
+      this.handDetectTimes.shift();
+    }
+    const span = now - this.handDetectTimes[0];
+    this.handDetectFps =
+      this.handDetectTimes.length > 1 && span > 0
+        ? ((this.handDetectTimes.length - 1) * 1000) / span
+        : 0;
+  }
+
+  audioLagSummary() {
+    const lags = this.audioArrivalLags;
+    if (!lags.length) return null;
+    const sorted = [...lags].sort((a, b) => a - b);
+    return {
+      last: Math.round(lags[lags.length - 1]),
+      min: Math.round(sorted[0]),
+      median: Math.round(sorted[Math.floor(sorted.length / 2)]),
+      max: Math.round(sorted[sorted.length - 1]),
+      samples: lags.length
+    };
+  }
+
+  processHandFrame(hand, now) {
+    const state = this.stateMachine.state;
+    const effectStateActive = state === STATES.VISIBLE || state === STATES.VANISHED;
+
     if (hand && hand.landmarks) {
       const result = this.detector.update(hand.landmarks, now);
       this.lastDetection = result;
-      if (result && result.confirmed && this.stateMachine.state === STATES.VANISHED) {
-        this.triggerSnap('snap', now);
+      if (result && result.confirmed && effectStateActive) {
+        this.emitGesture({
+          type: 'FINGER_SNAP',
+          timestamp: now,
+          confidence: result.confidence,
+          audioConfirmed: result.audioConfirmed
+        });
       }
     } else {
       this.detector.update(null, now);
+      this.lastDetection = { detected: false, reason: 'no-hand', confidence: 0, confirmed: false };
+    }
+
+    const snapReason = this.lastDetection ? this.lastDetection.reason : 'idle';
+    if (snapReason !== this.lastDebugReason) {
+      this.lastDebugReason = snapReason;
+      this.debugEvent(`snap: ${snapReason}`);
+    }
+
+    const hands = hand && Array.isArray(hand.hands) ? hand.hands : [];
+    const handsUp = this.handsUpDetector.update(hands, now);
+    this.lastHandsUp = handsUp;
+    if (handsUp.triggered && effectStateActive) {
+      this.emitGesture({
+        type: 'BOTH_HANDS_RAISED',
+        timestamp: now,
+        confidence: handsUp.confidenceOk ? 1 : 0,
+        debug: handsUp
+      });
+      this.debugEvent(`hands-up triggered (dwell ${handsUp.dwellMs}ms)`);
+    }
+  }
+
+  emitGesture(event) {
+    const gesture = { ...event, timestamp: event.timestamp || Date.now() };
+    this.lastGesture = gesture;
+    this.gestureCount += 1;
+    try {
+      this.onGesture(gesture);
+    } catch (error) {
+      this.onLog({ message: `Gesture listener failed: ${error.message}`, level: 'warning' });
     }
   }
 
@@ -749,6 +884,10 @@ export class SnapVanishPipeline {
 
   getStatus() {
     const state = this.stateMachine.state;
+    const snapDebug = this.detector.getDebug();
+    const detection = this.lastDetection || null;
+    const detectionDebug = (detection && detection.debug) || {};
+    const audioLag = this.audioLagSummary();
     return {
       ready: this.ready,
       loading: this.loading,
@@ -765,12 +904,35 @@ export class SnapVanishPipeline {
       platePlaceholder: Boolean(this.backgroundCanvas && this.backgroundPlaceholder),
       maskCoverage: this.maskCoverage,
       handPresent: Boolean(this.lastHand && this.lastHand.landmarks),
+      handCount: this.lastHand && Array.isArray(this.lastHand.hands) ? this.lastHand.hands.length : 0,
       handConfidence: this.lastDetection ? this.lastDetection.confidence || 0 : 0,
       lastDetectionReason: this.lastDetection ? this.lastDetection.reason : 'idle',
+      handsUp: this.lastHandsUp,
+      handsUpDebug: this.handsUpDetector.getDebug(),
+      snap: {
+        reason: detection ? detection.reason : 'idle',
+        confidence: detection ? detection.confidence || 0 : 0,
+        pinch: Number.isFinite(detectionDebug.pinch) ? detectionDebug.pinch : null,
+        tipSpeed: Number.isFinite(detectionDebug.tipSpeed) ? detectionDebug.tipSpeed : null,
+        pending: Boolean(snapDebug.pendingCandidate),
+        pendingWaitMs: snapDebug.pendingCandidate
+          ? Math.round(Date.now() - snapDebug.pendingCandidate.visualAt)
+          : 0,
+        audioOnlyCount: snapDebug.audioOnlyCount,
+        unconfirmedCandidates: snapDebug.unconfirmedCandidates,
+        anchoredConfirmCount: snapDebug.anchoredConfirmCount,
+        mode: this.audioMode || 'visual-only'
+      },
+      lastGesture: this.lastGesture,
+      gestureCount: this.gestureCount,
       audio: {
         ...this.audioServiceStatus,
         lastTransientAt: this.lastAudioAt,
-        transientCount: this.audioTransientCount
+        transientCount: this.audioTransientCount,
+        arrivalLagMs: audioLag,
+        audioArrivalLagMs: audioLag,
+        transientsWithoutVisual: snapDebug.audioOnlyCount,
+        candidatesWithoutAudio: snapDebug.unconfirmedCandidates
       },
       mic: {
         muted: this.muteController.isMuted(),
@@ -783,6 +945,8 @@ export class SnapVanishPipeline {
       handReady: this.handReady,
       segmentationReady: this.segmentationReady,
       fps: this.fps,
+      visionFps: Math.round(this.visionFps * 10) / 10,
+      handDetectFps: Math.round(this.handDetectFps * 10) / 10,
       processCost: Math.round(this.averageProcessCost * 10) / 10,
       qualityScale: Math.round(this.qualityScale * 100) / 100,
       particleBudget: Math.round(this.particleBudget * this.qualityScale),
@@ -798,7 +962,9 @@ export class SnapVanishPipeline {
     return {
       status: this.getStatus(),
       landmarks: this.lastHand && this.lastHand.landmarks ? this.lastHand.landmarks : null,
+      hands: this.lastHand && Array.isArray(this.lastHand.hands) ? this.lastHand.hands : [],
       detector: this.detector.getDebug(),
+      handsUp: this.handsUpDetector.getDebug(),
       mask: this.maskAlpha,
       maskWidth: this.maskWidth,
       maskHeight: this.maskHeight
